@@ -1,0 +1,167 @@
+name: Release Cross-Platform Packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (without v prefix, e.g. 1.0.0)'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+            echo "tag=v${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-linux:
+    needs: meta
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Linux .deb and .tar.gz
+        run: |
+          chmod +x packaging/build-release.sh
+          ./packaging/build-release.sh "${{ needs.meta.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: |
+            dist/mausmirror_${{ needs.meta.outputs.version }}_all.deb
+            dist/mausmirror-v${{ needs.meta.outputs.version }}-linux.tar.gz
+
+  build-windows:
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip "PyQt5==5.15.11" pyinstaller pillow
+      - name: Generate icon and build MausMirror.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python packaging/make-icon.py mausmirror.svg --ico mausmirror.ico
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pyinstaller --noconfirm --clean --windowed --onefile --name MausMirror --icon mausmirror.ico --hidden-import PyQt5.QtNetwork --hidden-import PyQt5.QtSvg --hidden-import maus_mirror --hidden-import maus_companion --exclude-module gi --add-data "mausmirror.svg;." --add-data "maus_mirror.py;." --add-data "maus_companion.py;." --add-data "mausmirror-lite.apk;." --add-data "mausmirror-companion.apk;." mausmirror.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path stage | Out-Null
+          Copy-Item dist/MausMirror.exe stage/MausMirror.exe
+          Copy-Item README.md stage/README.md
+          Copy-Item LICENSE stage/LICENSE
+          Compress-Archive -Path stage/* -DestinationPath "mausmirror-v${{ needs.meta.outputs.version }}-windows-x64.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-package
+          path: mausmirror-v${{ needs.meta.outputs.version }}-windows-x64.zip
+
+  build-macos:
+    needs: meta
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip "PyQt5==5.15.11" pyinstaller
+      - name: Generate .icns and build MausMirror.app
+        run: |
+          mkdir -p MausMirror.iconset
+          for sz in 16 32 128 256 512; do
+            python packaging/make-icon.py mausmirror.svg --png "MausMirror.iconset/icon_${sz}x${sz}.png" --size "$sz"
+            sz2=$((sz * 2))
+            python packaging/make-icon.py mausmirror.svg --png "MausMirror.iconset/icon_${sz}x${sz}@2x.png" --size "$sz2"
+          done
+          iconutil -c icns MausMirror.iconset -o MausMirror.icns
+          pyinstaller --noconfirm --clean --windowed --onedir --name MausMirror --icon MausMirror.icns --osx-bundle-identifier com.hathai2k2.mausmirror --hidden-import PyQt5.QtNetwork --hidden-import PyQt5.QtSvg --hidden-import maus_mirror --hidden-import maus_companion --exclude-module gi --add-data "mausmirror.svg:." --add-data "maus_mirror.py:." --add-data "maus_companion.py:." --add-data "mausmirror-lite.apk:." --add-data "mausmirror-companion.apk:." mausmirror.py
+          mkdir -p stage
+          ditto dist/MausMirror.app stage/MausMirror.app
+          cp README.md LICENSE stage/
+          ditto -c -k --sequesterRsrc stage "mausmirror-v${{ needs.meta.outputs.version }}-macos-arm64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-package
+          path: mausmirror-v${{ needs.meta.outputs.version }}-macos-arm64.zip
+
+  publish-release:
+    needs: [meta, build-linux, build-windows]
+    if: always() && needs.build-linux.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: release-artifacts
+      - uses: actions/download-artifact@v4
+        if: needs.build-windows.result == 'success'
+        with:
+          name: windows-package
+          path: release-artifacts
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-artifacts
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          generate_release_notes: true
+          files: release-artifacts/*
+
+  publish-macos:
+    needs: [meta, publish-release, build-macos]
+    if: needs.build-macos.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: release-artifacts
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: windows-package
+          path: release-artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-package
+          path: release-artifacts
+      - name: Update SHA256SUMS with macOS package
+        run: |
+          cd release-artifacts
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+      - name: Attach macOS asset and updated checksums
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          files: |
+            release-artifacts/*macos-arm64.zip
+            release-artifacts/SHA256SUMS.txt
